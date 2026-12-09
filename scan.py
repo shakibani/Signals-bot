@@ -24,8 +24,8 @@ from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 
 # ===================== SETTINGS =====================
-TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TOKEN = os.environ.get("8947117506:AAG4zp6-pxQB-c3w4DvgHoffmv_hYkdzA_A", "")
+CHAT_ID = os.environ.get(" 6281204136", "")
 
 TIMEFRAMES = ["15m", "1h", "4h"]
 LOOKBACK = {"15m": 4, "1h": 2, "4h": 2}   # how many last closed candles to check (covers GitHub delays)
