@@ -24,8 +24,8 @@ from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 
 # ===================== SETTINGS =====================
-TOKEN = os.environ.get("8947117506:AAG4zp6-pxQB-c3w4DvgHoffmv_hYkdzA_A", "")
-CHAT_ID = os.environ.get(" 6281204136", "")
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 TIMEFRAMES = ["15m", "1h", "4h"]
 LOOKBACK = {"15m": 4, "1h": 2, "4h": 2}   # how many last closed candles to check (covers GitHub delays)
@@ -46,7 +46,13 @@ STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "BUSD", "DAI", "EUR", "EURI", "AEUR"
 session = requests.Session()
 
 
+TG_FATAL = False   # set to True when Telegram permanently rejects us (bad token / chat id)
+
+
 def tg_send(text):
+    global TG_FATAL
+    if TG_FATAL:
+        return False
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     for _ in range(3):
         try:
@@ -54,6 +60,11 @@ def tg_send(text):
             if r.status_code == 200:
                 return True
             print("Telegram error:", r.text)
+            if r.status_code in (400, 401, 403, 404):   # permanent problem, do not retry
+                TG_FATAL = True
+                print(f"CHECK SECRETS -> token length={len(TOKEN)}, chat_id length={len(CHAT_ID)}, "
+                      f"chat_id looks numeric={CHAT_ID.lstrip('-').isdigit()}")
+                return False
         except Exception as e:
             print("Telegram exception:", e)
         time.sleep(2)
@@ -258,15 +269,26 @@ def save_state(state):
         json.dump(state, f)
 
 
+def safe_scan(symbol, tf):
+    try:
+        return scan_symbol(symbol, tf)
+    except Exception as e:
+        print("Scan error:", symbol, tf, e)
+        return []
+
+
 def main():
+    if not TOKEN or not CHAT_ID:
+        raise SystemExit("TELEGRAM_TOKEN or TELEGRAM_CHAT_ID secret is empty")
     if os.environ.get("TEST", "").lower() == "true":
-        tg_send("✅ ربات سیگنال وصل شد و کار می‌کند.")
+        if not tg_send("✅ ربات سیگنال وصل شد و کار می‌کند."):
+            raise SystemExit("Test message failed - fix the secrets and run again")
     state = load_state()
     sent = state["sent"]
     symbols = load_symbols()
     jobs = [(s, tf) for tf in TIMEFRAMES for s in symbols]
     with ThreadPoolExecutor(max_workers=6) as ex:
-        results = list(ex.map(lambda a: scan_symbol(*a), jobs))
+        results = list(ex.map(lambda a: safe_scan(*a), jobs))
     new = 0
     for sigs in results:
         for key, msg in sigs:
@@ -278,6 +300,8 @@ def main():
                 time.sleep(0.4)
     save_state(state)
     print(f"Done. New signals sent: {new}")
+    if TG_FATAL:
+        raise SystemExit("Telegram rejected the messages - check TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
 
 
 if __name__ == "__main__":
