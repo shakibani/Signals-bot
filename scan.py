@@ -4,20 +4,23 @@ Crypto Signals -> Telegram   (runs free on GitHub Actions)
 
 Each timeframe 15m / 1h / 4h is scanned and signalled separately, CLOSED candles only.
 
-Strategies:
-  1) MA25 x MA50 with MA100 filter                      (targets 5/10/15 %)
-  2) MA7  x MA25 with MA99  filter                      (targets 5/10/15 %)
-  3) Ichimoku STRICT (all conditions together)          (stop on the cloud, reward:risk 1:3)
+Strategies
+  1) MA 7/9 + MA99    : MA7 crosses MA9 while both are above (LONG) / below (SHORT) MA99,
+                        only the 1st or 2nd cross since the trend started.
+                        15m  -> candle must have (almost) no wicks.
+                        1h/4h-> candle structure must show strength (body, close position, opposing wick, volume).
+  2) MA 25/50 + MA100 : same idea (1st or 2nd cross) on all timeframes.
+  3) Ichimoku IMMEDIATE (all conditions, NO moving averages) - stop on the cloud, reward:risk 1:3.
+  4) Ichimoku RETEST    (pullback to Kijun/cloud + confirmation candle) - stop on structure, 1:3.
 
-Ichimoku STRICT conditions (SHORT; LONG is the mirror image):
-  a) candle closed BELOW the cloud
-  b) cloud colour turned green -> red
-  c) Tenkan (conversion) crossed Kijun (base) downward
-  d) Chikou (lagging span) is outside the cloud, below it
-  e) ADX >= 28 and -DI > +DI
-  f) candle below MA99 and MA7 crossed MA25 downward
-The signal is sent the moment the LAST missing condition is completed.
-Events (b, c, f) must have happened within the last few candles (see settings).
+Filters on every signal
+  - trend strength: ADX >= min, ADX rising, ADX not exhausted (> ADX_MAX), DI in the signal direction
+  - "already pumped/dumped" check: warns (or skips) when price already moved far / is far from MA50
+  - signals older than MAX_AGE_MIN are dropped; the delay is printed in the message
+
+Timing
+  LOOP_MINUTES > 0 -> the job stays alive and scans the moment each candle closes (much less delay).
+  LOOP_MINUTES = 0 -> one single scan (old behaviour).
 """
 import os
 import json
@@ -33,23 +36,57 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 TIMEFRAMES = ["15m", "1h", "4h"]
-LOOKBACK = {"15m": 4, "1h": 2, "4h": 2}   # how many last closed candles to check (covers GitHub delays)
+LOOKBACK = {"15m": 3, "1h": 2, "4h": 2}   # how many last closed candles to check on each scan
 TOP_N = 150
-TARGETS = [0.05, 0.10, 0.15]               # for the two MA strategies
-ATR_STOP_MULT = 2.0                        # for the two MA strategies
-ADX_MIN = 22                               # MA strategies
-ADX_STRONG = 35
+TARGETS = [0.05, 0.10, 0.15]               # MA strategies
+ATR_STOP_MULT = 2.0                        # MA strategies
 VOLUME_MULT = 1.0
 MA_TYPE = "SMA"            # "SMA" or "EMA"
 STATE_FILE = "state.json"
 
-# ---- Ichimoku STRICT ----
-ADX_MIN_ICH = 25           # trend strength for Ichimoku signals
-ICH_EVENT_WINDOW = 15      # Tenkan/Kijun cross and MA7/MA25 cross must be within the last N candles
+# ---- trend strength (all strategies) ----
+ADX_MIN = 22               # MA strategies
+ADX_MIN_ICH = 25           # Ichimoku strategies
+ADX_STRONG = 35            # label "strong"
+ADX_RISING = True          # ADX must be higher than 3 candles ago
+ADX_MAX = 55               # above this the trend is usually exhausted -> skip (None = off)
+
+# ---- MA strategies ----
+MAX_CROSS = 2              # only the 1st or 2nd cross since the trend (MA above/below the filter MA) started
+WICK_MAX_15M = 0.12        # 15m: each wick at most 12% of the candle range ("no wick" in practice)
+BODY_MIN_HTF = 0.5         # 1h/4h: body at least 50% of the range
+CLOSE_POS_HTF = 0.7        # 1h/4h: close in the top/bottom 30% of the range
+OPP_WICK_MAX_HTF = 0.25    # 1h/4h: wick against the signal at most 25% of the range
+
+# ---- Ichimoku ----
+ICH_EVENT_WINDOW = 15      # Tenkan/Kijun cross must be within the last N candles
 ICH_FLIP_WINDOW = 26       # cloud colour change must be within the last N candles
 RR = 3.0                   # reward : risk = 1 : 3
 SL_BUFFER = 0.001          # stop a tiny bit beyond the cloud edge (0.1 %)
-MAX_RISK_PCT = {"15m": 6.0, "1h": 10.0, "4h": 15.0}   # skip if the cloud is too far (stop too wide). None/0 = off
+MAX_RISK_PCT = {"15m": 6.0, "1h": 10.0, "4h": 15.0}   # skip if the stop is too far. None/0 = off
+
+RETEST_ENABLED = True
+RETEST_WINDOW = 20         # the full Ichimoku conditions must have been met within the last N candles
+RETEST_TOUCH_ATR = 0.5     # candle must come within 0.5 ATR of Kijun/cloud edge
+RETEST_SL_ATR = 0.3        # stop = beyond structure + 0.3 ATR
+CLOSE_POS = 0.7            # confirmation candle closes in the top/bottom 30% of its range
+MIN_ROOM_R = 2.0           # skip if the nearest swing level leaves less than 2R of room
+SWING_LOOKBACK = 60
+
+# ---- "already pumped / dumped" filter ----
+PUMP_MODE = "warn_skip"    # "off" | "warn" (only a warning) | "warn_skip" (warn when mild, skip when extreme)
+EXT_CANDLES = 30           # look at the last 30 candles
+EXT_WARN_ATR, EXT_SKIP_ATR = 8.0, 14.0     # move of the last 30 candles measured in ATR
+DIST_WARN_ATR, DIST_SKIP_ATR = 4.0, 7.0    # distance from MA50 in ATR
+CANDLE_WARN_ATR, CANDLE_SKIP_ATR = 3.0, 5.0  # size of the signal candle in ATR
+
+# ---- leverage hint shown in every message ----
+LEV_LOSS_PCT = 50          # loss at the stop is about 50% of the margin (liquidation ~2x further away)
+MAX_LEV = 25
+
+# ---- timing ----
+CLOSE_DELAY = 8            # seconds to wait after a candle closes before scanning
+MAX_AGE_MIN = {"15m": 30, "1h": 75, "4h": 240}   # drop signals older than this (minutes)
 # ====================================================
 
 BINANCE = "https://data-api.binance.vision"
@@ -140,6 +177,12 @@ def get_candles(symbol, tf):
     return df[df["close_time"] < now_ms].reset_index(drop=True)   # closed candles only
 
 
+def last_n(s, i, n):
+    """The n candles ending at index i (inclusive); i is negative (-1 = last closed candle)."""
+    end = None if i == -1 else i + 1
+    return s.iloc[i - n + 1:end]
+
+
 def ma(s, n):
     return s.ewm(span=n, adjust=False).mean() if MA_TYPE == "EMA" else s.rolling(n).mean()
 
@@ -161,7 +204,7 @@ def adx_calc(df, n=14):
 
 def prepare(df):
     c, h, l = df["close"], df["high"], df["low"]
-    ind = {"ma": {n: ma(c, n) for n in (7, 25, 50, 99, 100)}}
+    ind = {"ma": {n: ma(c, n) for n in (7, 9, 25, 50, 99, 100)}}
     tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
     kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2
     span_a_f = (tenkan + kijun) / 2                                   # not shifted = colour of the cloud ahead
@@ -176,40 +219,127 @@ def prepare(df):
     return ind
 
 
-# ---------------------- MA strategies ----------------------
-def strat_ma_cross(ind, fast, mid, slow, i):
-    p = i - 1
-    f, m, s = ind["ma"][fast], ind["ma"][mid], ind["ma"][slow]
-    if np.isnan(s.iloc[p]) or np.isnan(s.iloc[i]):
-        return None
-    if f.iloc[p] >= m.iloc[p] and f.iloc[i] < m.iloc[i] and f.iloc[i] < s.iloc[i] and m.iloc[i] < s.iloc[i]:
-        return "SHORT"
-    if f.iloc[p] <= m.iloc[p] and f.iloc[i] > m.iloc[i] and f.iloc[i] > s.iloc[i] and m.iloc[i] > s.iloc[i]:
-        return "LONG"
-    return None
-
-
-STRATEGIES = [
-    ("MA 25/50 + MA100", lambda df, ind, i: strat_ma_cross(ind, 25, 50, 100, i)),
-    ("MA 7/25 + MA99", lambda df, ind, i: strat_ma_cross(ind, 7, 25, 99, i)),
-]
+# ---------------------- trend strength ----------------------
+def adx_ok(ind, i, side, min_adx):
+    """ADX strong enough, rising, not exhausted, and DI points in the signal direction."""
+    adx = ind["adx"].iloc[i]
+    if np.isnan(adx) or adx < min_adx:
+        return False
+    if ADX_MAX and adx > ADX_MAX:
+        return False
+    if ADX_RISING and not adx > ind["adx"].iloc[i - 3]:
+        return False
+    if side == "SHORT":
+        return bool(ind["mdi"].iloc[i] > ind["pdi"].iloc[i])
+    return bool(ind["pdi"].iloc[i] > ind["mdi"].iloc[i])
 
 
 def strength_ok(df, ind, i, side):
-    adx, pdi, mdi = ind["adx"].iloc[i], ind["pdi"].iloc[i], ind["mdi"].iloc[i]
-    if np.isnan(adx) or adx < ADX_MIN:
+    if not adx_ok(ind, i, side, ADX_MIN):
         return False, 0
-    if side == "LONG" and not pdi > mdi:
+    if df["volume"].iloc[i] < VOLUME_MULT * df["volume"].iloc[i - 20:i].mean():
         return False, 0
-    if side == "SHORT" and not mdi > pdi:
-        return False, 0
-    avg_vol = df["volume"].iloc[i - 20:i].mean()
-    if df["volume"].iloc[i] < VOLUME_MULT * avg_vol:
-        return False, 0
-    return True, adx
+    return True, ind["adx"].iloc[i]
 
 
-# ---------------------- Ichimoku STRICT ----------------------
+# ---------------------- "already pumped / dumped" ----------------------
+def pump_status(df, ind, i, side):
+    """('ok'|'warn'|'skip', text). Measures how far the price already ran before the signal."""
+    if PUMP_MODE == "off":
+        return "ok", ""
+    atr = ind["atr"].iloc[i]
+    if np.isnan(atr) or atr <= 0:
+        return "ok", ""
+    c = df["close"].iloc[i]
+    if side == "LONG":
+        ext = (c - last_n(df["low"], i, EXT_CANDLES + 1).min()) / atr
+    else:
+        ext = (last_n(df["high"], i, EXT_CANDLES + 1).max() - c) / atr
+    m50 = ind["ma"][50].iloc[i]
+    dist = 0.0 if np.isnan(m50) else abs(c - m50) / atr
+    size = (df["high"].iloc[i] - df["low"].iloc[i]) / atr
+    ext_pct = ext * atr / c * 100
+    if PUMP_MODE == "warn_skip" and (ext >= EXT_SKIP_ATR or dist >= DIST_SKIP_ATR or size >= CANDLE_SKIP_ATR):
+        return "skip", ""
+    notes = []
+    word = "پامپ" if side == "LONG" else "دامپ"
+    if ext >= EXT_WARN_ATR:
+        notes.append(f"قیمت در {EXT_CANDLES} کندل اخیر حدود {ext_pct:.0f}% {word} شده")
+    if dist >= DIST_WARN_ATR:
+        notes.append(f"فاصلهٔ زیاد از MA50 ({dist:.1f} ATR)")
+    if size >= CANDLE_WARN_ATR:
+        notes.append(f"کندل سیگنال خیلی بزرگ است ({size:.1f} ATR)")
+    if notes:
+        return "warn", "⚠️ هشدار ورود دیر/کشیده: " + " | ".join(notes) + ". ریسک برگشت بیشتر است."
+    return "ok", ""
+
+
+# ---------------------- MA strategies ----------------------
+def cross_count(ind, fast, mid, slow, i, long):
+    """Number of fast-over-mid crosses (in the signal direction) since the trend started.
+    The trend starts when BOTH fast and mid moved above (LONG) / below (SHORT) the filter MA."""
+    f, m, s = ind["ma"][fast], ind["ma"][mid], ind["ma"][slow]
+    count = 0
+    for k in range(300):
+        idx = i - k
+        try:
+            fv, mv, sv = f.iloc[idx], m.iloc[idx], s.iloc[idx]
+            fp, mp = f.iloc[idx - 1], m.iloc[idx - 1]
+        except IndexError:
+            break
+        if np.isnan(sv) or np.isnan(fp) or np.isnan(mp):
+            break
+        in_trend = (fv > sv and mv > sv) if long else (fv < sv and mv < sv)
+        if not in_trend:
+            break
+        crossed_now = (fp <= mp and fv > mv) if long else (fp >= mp and fv < mv)
+        if crossed_now:
+            count += 1
+    return count
+
+
+def strat_ma_cross(ind, fast, mid, slow, i):
+    f, m, s = ind["ma"][fast], ind["ma"][mid], ind["ma"][slow]
+    if any(np.isnan(x) for x in (s.iloc[i], f.iloc[i - 1], m.iloc[i - 1])):
+        return None
+    if f.iloc[i - 1] <= m.iloc[i - 1] and f.iloc[i] > m.iloc[i] and f.iloc[i] > s.iloc[i] and m.iloc[i] > s.iloc[i]:
+        if cross_count(ind, fast, mid, slow, i, True) <= MAX_CROSS:
+            return "LONG"
+    if f.iloc[i - 1] >= m.iloc[i - 1] and f.iloc[i] < m.iloc[i] and f.iloc[i] < s.iloc[i] and m.iloc[i] < s.iloc[i]:
+        if cross_count(ind, fast, mid, slow, i, False) <= MAX_CROSS:
+            return "SHORT"
+    return None
+
+
+def candle_structure(df, ind, i, side, tf):
+    """15m: (almost) no wicks.  1h/4h: strong body, close near the extreme, small opposing wick, volume."""
+    o, h, l, c = (df[k].iloc[i] for k in ("open", "high", "low", "close"))
+    rng = h - l
+    if rng <= 0:
+        return False
+    upper = (h - max(o, c)) / rng
+    lower = (min(o, c) - l) / rng
+    body = abs(c - o) / rng
+    long = side == "LONG"
+    if (c > o) != long:                                   # candle colour must agree with the signal
+        return False
+    if tf == "15m":
+        return upper <= WICK_MAX_15M and lower <= WICK_MAX_15M
+    close_pos = (c - l) / rng if long else (h - c) / rng
+    opp_wick = upper if long else lower
+    if body < BODY_MIN_HTF or close_pos < CLOSE_POS_HTF or opp_wick > OPP_WICK_MAX_HTF:
+        return False
+    return df["volume"].iloc[i] >= VOLUME_MULT * df["volume"].iloc[i - 20:i].mean()
+
+
+# name, side function, candle rule (or None)
+STRATEGIES = [
+    ("MA 7/9 + MA99", lambda df, ind, i: strat_ma_cross(ind, 7, 9, 99, i), candle_structure),
+    ("MA 25/50 + MA100", lambda df, ind, i: strat_ma_cross(ind, 25, 50, 100, i), None),
+]
+
+
+# ---------------------- Ichimoku IMMEDIATE (no moving averages) ----------------------
 def crossed(a, b, i, window, down):
     """Did series a cross series b (down or up) at any of the last `window` candles ending at i?"""
     for j in range(i - window + 1, i + 1):
@@ -223,7 +353,7 @@ def crossed(a, b, i, window, down):
 
 
 def ich_state(df, ind, i, side):
-    """True when ALL Ichimoku-strict conditions hold at candle i (negative index)."""
+    """True when ALL Ichimoku conditions hold at candle i (negative index)."""
     short = side == "SHORT"
     c = df["close"]
     top, bot = ind["top"], ind["bot"]
@@ -238,12 +368,7 @@ def ich_state(df, ind, i, side):
         return False
 
     # e) trend strength
-    adx = ind["adx"].iloc[i]
-    if np.isnan(adx) or adx < ADX_MIN_ICH:
-        return False
-    if short and not ind["mdi"].iloc[i] > ind["pdi"].iloc[i]:
-        return False
-    if not short and not ind["pdi"].iloc[i] > ind["mdi"].iloc[i]:
+    if not adx_ok(ind, i, side, ADX_MIN_ICH):
         return False
 
     # d) Chikou (today's close drawn 26 candles back) is outside the cloud
@@ -273,17 +398,6 @@ def ich_state(df, ind, i, side):
         return False
     if not short and not (tk.iloc[i] > kj.iloc[i] and crossed(tk, kj, i, ICH_EVENT_WINDOW, False)):
         return False
-
-    # f) candle vs MA99 and MA7 x MA25 cross
-    m7, m25, m99 = ind["ma"][7], ind["ma"][25], ind["ma"][99]
-    if np.isnan(m99.iloc[i]):
-        return False
-    if short and not (price < m99.iloc[i] and m7.iloc[i] < m25.iloc[i]
-                      and crossed(m7, m25, i, ICH_EVENT_WINDOW, True)):
-        return False
-    if not short and not (price > m99.iloc[i] and m7.iloc[i] > m25.iloc[i]
-                          and crossed(m7, m25, i, ICH_EVENT_WINDOW, False)):
-        return False
     return True
 
 
@@ -295,6 +409,112 @@ def ich_signal(df, ind, i):
     return None
 
 
+# ---------------------- Ichimoku RETEST ----------------------
+def retest_pattern(df, ind, i, side):
+    """Name of the confirmation pattern at candle i if a valid retest is happening, else None."""
+    short = side == "SHORT"
+    o, h, l, c = (df[k].iloc[i] for k in ("open", "high", "low", "close"))
+    atr = ind["atr"].iloc[i]
+    kj, top, bot = ind["kijun"].iloc[i], ind["top"].iloc[i], ind["bot"].iloc[i]
+    if any(np.isnan(x) for x in (atr, kj, top, bot)):
+        return None
+    rng = h - l
+    if rng <= 0:
+        return None
+
+    if not adx_ok(ind, i, side, ADX_MIN_ICH):
+        return None
+
+    # cloud colour still agrees; candle closed beyond the Kijun AND the cloud (re-acceptance)
+    sa, sb = ind["sa_f"].iloc[i], ind["sb_f"].iloc[i]
+    if short:
+        if not sa < sb:
+            return None
+        if not c < min(kj, bot):
+            return None
+        if not (h - c) / rng >= CLOSE_POS:
+            return None
+    else:
+        if not sa > sb:
+            return None
+        if not c > max(kj, top):
+            return None
+        if not (c - l) / rng >= CLOSE_POS:
+            return None
+
+    if df["volume"].iloc[i] < VOLUME_MULT * df["volume"].iloc[i - 20:i].mean():
+        return None
+
+    # price touched the Kijun / cloud edge in the last 3 candles
+    touched = False
+    for j in range(i - 2, i + 1):
+        a = ind["atr"].iloc[j]
+        if short:
+            lvl = min(ind["kijun"].iloc[j], ind["bot"].iloc[j])
+            if df["high"].iloc[j] >= lvl - RETEST_TOUCH_ATR * a:
+                touched = True
+        else:
+            lvl = max(ind["kijun"].iloc[j], ind["top"].iloc[j])
+            if df["low"].iloc[j] <= lvl + RETEST_TOUCH_ATR * a:
+                touched = True
+    if not touched:
+        return None
+
+    # confirmation candle structure
+    body = abs(c - o)
+    o1, c1 = df["open"].iloc[i - 1], df["close"].iloc[i - 1]
+    pattern = None
+    if short:
+        upper = h - max(o, c)
+        if c < o and upper >= 2 * body and upper >= 0.5 * rng:
+            pattern = "پین‌بار (رد شدن از سطح)"
+        elif c1 > o1 and c < o and c <= o1 and o >= c1 and body >= 0.3 * atr:
+            pattern = "انگالفینگ نزولی"
+        elif c < o and c < df["low"].iloc[i - 4:i].min():
+            pattern = "شکست ساختار (کف قبلی شکست)"
+    else:
+        lower = min(o, c) - l
+        if c > o and lower >= 2 * body and lower >= 0.5 * rng:
+            pattern = "پین‌بار (رد شدن از سطح)"
+        elif c1 < o1 and c > o and c >= o1 and o <= c1 and body >= 0.3 * atr:
+            pattern = "انگالفینگ صعودی"
+        elif c > o and c > df["high"].iloc[i - 4:i].max():
+            pattern = "شکست ساختار (سقف قبلی شکست)"
+    if not pattern:
+        return None
+
+    # context: the full Ichimoku conditions were met recently (the breakout this retest belongs to)
+    if not any(ich_state(df, ind, j, side) for j in range(i - RETEST_WINDOW, i - 1)):
+        return None
+    return pattern
+
+
+def retest_signal(df, ind, i):
+    """Returns (side, stop_loss, pattern) on the first candle where a valid retest + confirmation appears."""
+    for side in ("SHORT", "LONG"):
+        pat = retest_pattern(df, ind, i, side)
+        if not pat or retest_pattern(df, ind, i - 1, side):
+            continue
+        entry = df["close"].iloc[i]
+        atr = ind["atr"].iloc[i]
+        if side == "SHORT":
+            lvl = min(ind["kijun"].iloc[i], ind["bot"].iloc[i])
+            sl = max(last_n(df["high"], i, 3).max(), lvl) + RETEST_SL_ATR * atr
+            risk = sl - entry
+            sup = df["low"].iloc[i - SWING_LOOKBACK:i].min()
+            if not risk > 0 or (sup < entry and entry - sup < MIN_ROOM_R * risk):
+                continue
+        else:
+            lvl = max(ind["kijun"].iloc[i], ind["top"].iloc[i])
+            sl = min(last_n(df["low"], i, 3).min(), lvl) - RETEST_SL_ATR * atr
+            risk = entry - sl
+            res = df["high"].iloc[i - SWING_LOOKBACK:i].max()
+            if not risk > 0 or (res > entry and res - entry < MIN_ROOM_R * risk):
+                continue
+        return side, sl, pat
+    return None
+
+
 # ---------------------- messages ----------------------
 def fmt(x):
     return f"{x:.8g}"
@@ -302,6 +522,13 @@ def fmt(x):
 
 def kabul_time(close_time):
     return datetime.fromtimestamp(close_time / 1000, tz=KABUL).strftime("%Y-%m-%d %H:%M")
+
+
+def lev_text(stop_pct):
+    """Leverage hint: loss at the stop ~ LEV_LOSS_PCT % of the margin, so liquidation comes well after the stop."""
+    lev = int(max(1, min(MAX_LEV, LEV_LOSS_PCT / max(stop_pct, 0.01))))
+    return (f"⚙️ حداکثر لوریج منطقی: {lev}x (ضرر در استاپ ≈ {stop_pct * lev:.0f}% مارجین). "
+            f"لوریج بالاتر = لیکوئید شدن قبل از استاپ!")
 
 
 def build_message(symbol, tf, name, side, entry, atr, adx_val, close_time):
@@ -321,7 +548,32 @@ def build_message(symbol, tf, name, side, entry, atr, adx_val, close_time):
         f"🎯 تارگت 2 (10%): {fmt(t[1])}\n"
         f"🎯 تارگت 3 (15%): {fmt(t[2])}\n"
         f"🛑 استاپ‌لاس (ATR): {fmt(sl)}\n"
+        f"{lev_text(abs(entry - sl) / entry * 100)}\n"
         f"قدرت روند ADX: {adx_val:.1f} ({power})\n"
+        f"⚠️ مدیریت سرمایه را فراموش نکن."
+    )
+
+
+def build_message_retest(symbol, tf, side, entry, sl, adx_val, close_time, pattern):
+    sign = 1 if side == "LONG" else -1
+    emoji = "🟢" if side == "LONG" else "🔴"
+    risk = abs(entry - sl)
+    tps = [entry + sign * risk * k for k in (1, 2, RR)]
+    risk_pct = risk / entry * 100
+    return (
+        f"{emoji} سیگنال {'لانگ (خرید)' if side == 'LONG' else 'شارت (فروش)'} - ✅ ریتست + کندل تأیید\n"
+        f"ارز: {symbol}\n"
+        f"تایم‌فریم: {tf}\n"
+        f"کندل تأیید: {pattern}\n"
+        f"بسته شدن کندل (وقت کابل): {kabul_time(close_time)}\n"
+        f"قیمت ورود: {fmt(entry)}\n"
+        f"🛑 استاپ‌لاس (زیر/بالای ساختار): {fmt(sl)}  (ریسک {risk_pct:.2f}%)\n"
+        f"{lev_text(risk_pct)}\n"
+        f"🎯 تارگت 1 (ریوارد 1 به 1): {fmt(tps[0])}\n"
+        f"🎯 تارگت 2 (ریوارد 1 به 2): {fmt(tps[1])}\n"
+        f"🎯 تارگت اصلی (ریوارد 1 به 3): {fmt(tps[2])}  ({risk_pct * RR:.2f}%)\n"
+        f"قدرت روند ADX: {adx_val:.1f}\n"
+        f"💡 پیشنهاد: در تارگت 1 نصف را ببند و استاپ را به قیمت ورود بیاور.\n"
         f"⚠️ مدیریت سرمایه را فراموش نکن."
     )
 
@@ -333,18 +585,18 @@ def build_message_ich(symbol, tf, side, entry, sl, adx_val, close_time):
     tps = [entry + sign * risk * k for k in (1, 2, RR)]
     risk_pct = risk / entry * 100
     return (
-        f"{emoji} سیگنال {'لانگ (خرید)' if side == 'LONG' else 'شارت (فروش)'} - ایچیموکو کامل ⭐\n"
+        f"{emoji} سیگنال {'لانگ (خرید)' if side == 'LONG' else 'شارت (فروش)'} - ⚡ ورود فوری (ایچیموکو کامل)\n"
         f"ارز: {symbol}\n"
         f"تایم‌فریم: {tf}\n"
         f"بسته شدن کندل (وقت کابل): {kabul_time(close_time)}\n"
         f"قیمت ورود: {fmt(entry)}\n"
         f"🛑 استاپ‌لاس ({'بالای' if side == 'SHORT' else 'زیر'} ابر): {fmt(sl)}  (ریسک {risk_pct:.2f}%)\n"
+        f"{lev_text(risk_pct)}\n"
         f"🎯 تارگت 1 (ریوارد 1 به 1): {fmt(tps[0])}\n"
         f"🎯 تارگت 2 (ریوارد 1 به 2): {fmt(tps[1])}\n"
         f"🎯 تارگت اصلی (ریوارد 1 به 3): {fmt(tps[2])}  ({risk_pct * RR:.2f}%)\n"
         f"قدرت روند ADX: {adx_val:.1f}\n"
-        f"✅ شرایط: بسته شدن بیرون ابر، تغییر رنگ ابر، کراس تنکان/کیجون، لگینگ اسپن بیرون ابر، "
-        f"MA7/MA25 + MA99\n"
+        f"✅ شرایط: بسته شدن بیرون ابر، تغییر رنگ ابر، کراس تنکان/کیجون، لگینگ اسپن بیرون ابر، ADX\n"
         f"⚠️ مدیریت سرمایه را فراموش نکن."
     )
 
@@ -356,21 +608,42 @@ def scan_symbol(symbol, tf):
         return []
     ind = prepare(df)
     out = []
+
+    def add(key, msg, side, i):
+        status, note = pump_status(df, ind, i, side)
+        if status == "skip":
+            return
+        if note:
+            msg += "\n" + note
+        out.append((key, msg))
+
     for k in range(1, LOOKBACK[tf] + 1):
         i = -k
         ct = int(df["close_time"].iloc[i])
         price = df["close"].iloc[i]
 
-        for name, fn in STRATEGIES:
+        for name, fn, candle_rule in STRATEGIES:
             side = fn(df, ind, i)
             if not side:
                 continue
             ok, adx_val = strength_ok(df, ind, i, side)
             if not ok:
                 continue
+            if candle_rule and not candle_rule(df, ind, i, side, tf):
+                continue
             key = f"{symbol}|{tf}|{name}|{side}|{ct}"
-            msg = build_message(symbol, tf, name, side, price, ind["atr"].iloc[i], adx_val, ct)
-            out.append((key, msg))
+            add(key, build_message(symbol, tf, name, side, price, ind["atr"].iloc[i], adx_val, ct), side, i)
+
+        if RETEST_ENABLED:
+            rs = retest_signal(df, ind, i)
+            if rs:
+                r_side, r_sl, r_pat = rs
+                r_risk = abs(r_sl - price) / price * 100
+                r_max = MAX_RISK_PCT.get(tf)
+                if not (r_max and r_risk > r_max):
+                    key = f"{symbol}|{tf}|Ichimoku Retest|{r_side}|{ct}"
+                    add(key, build_message_retest(symbol, tf, r_side, price, r_sl,
+                                                  ind["adx"].iloc[i], ct, r_pat), r_side, i)
 
         side = ich_signal(df, ind, i)
         if side:
@@ -383,8 +656,7 @@ def scan_symbol(symbol, tf):
             if max_risk and risk_pct > max_risk:
                 continue
             key = f"{symbol}|{tf}|Ichimoku Strict|{side}|{ct}"
-            msg = build_message_ich(symbol, tf, side, price, sl, ind["adx"].iloc[i], ct)
-            out.append((key, msg))
+            add(key, build_message_ich(symbol, tf, side, price, sl, ind["adx"].iloc[i], ct), side, i)
     return out
 
 
@@ -411,29 +683,73 @@ def safe_scan(symbol, tf):
         return []
 
 
+def scan_and_send(symbols, tfs, state):
+    """Scan the given timeframes, send new signals, return how many were sent."""
+    sent = state["sent"]
+    jobs = [(s, tf) for tf in tfs for s in symbols]
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(lambda a: safe_scan(*a), jobs))
+    new = 0
+    now_ms = int(time.time() * 1000)
+    for sigs in results:
+        for key, msg in sigs:
+            if key in sent:
+                continue
+            parts = key.split("|")
+            tf, ct = parts[1], int(parts[-1])
+            age_min = (now_ms - ct) / 60000
+            if age_min > MAX_AGE_MIN.get(tf, 10 ** 9):      # too old to be useful
+                continue
+            if age_min >= 3:
+                msg += f"\n⏱ تأخیر نسبت به بسته شدن کندل: {age_min:.0f} دقیقه"
+            if tg_send(msg):
+                sent[key] = time.time()
+                new += 1
+                time.sleep(0.4)
+    print(time.strftime("%H:%M:%S"), f"scanned {','.join(tfs)} -> new signals sent: {new}")
+    return new
+
+
+def due_timeframes(boundary_ts):
+    """Which timeframes just closed at this 15-minute boundary (UTC epoch seconds)."""
+    due = ["15m"]
+    if boundary_ts % 3600 == 0:
+        due.append("1h")
+    if boundary_ts % 14400 == 0:
+        due.append("4h")
+    return due
+
+
 def main():
     if not TOKEN or not CHAT_ID:
         raise SystemExit("TELEGRAM_TOKEN or TELEGRAM_CHAT_ID secret is empty")
     if os.environ.get("TEST", "").lower() == "true":
         if not tg_send("✅ ربات سیگنال وصل شد و کار می‌کند."):
             raise SystemExit("Test message failed - fix the secrets and run again")
+        print("Test message sent. (Test mode does not scan, to avoid duplicate signals.)")
+        return
+
+    loop_min = float(os.environ.get("LOOP_MINUTES", "0") or 0)
     state = load_state()
-    sent = state["sent"]
     symbols = load_symbols()
-    jobs = [(s, tf) for tf in TIMEFRAMES for s in symbols]
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        results = list(ex.map(lambda a: safe_scan(*a), jobs))
-    new = 0
-    for sigs in results:
-        for key, msg in sigs:
-            if key in sent:
-                continue
-            if tg_send(msg):
-                sent[key] = time.time()
-                new += 1
-                time.sleep(0.4)
+    scan_and_send(symbols, TIMEFRAMES, state)        # catch-up scan (also the only scan when not looping)
     save_state(state)
-    print(f"Done. New signals sent: {new}")
+
+    if loop_min > 0:
+        deadline = time.time() + loop_min * 60
+        last_b = int(time.time() // 900)
+        print(f"Loop mode: watching candle closes for {loop_min:.0f} minutes")
+        while time.time() < deadline and not TG_FATAL:
+            now = time.time()
+            b = int(now // 900)
+            if b > last_b and now - b * 900 >= CLOSE_DELAY:
+                last_b = b
+                try:
+                    scan_and_send(symbols, due_timeframes(b * 900), state)
+                    save_state(state)
+                except Exception as e:
+                    print("Loop scan error:", e)
+            time.sleep(3)
     if TG_FATAL:
         raise SystemExit("Telegram rejected the messages - check TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
 
