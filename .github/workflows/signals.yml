@@ -2,11 +2,13 @@ name: signals
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # every 30 minutes; each run stays alive ~45 minutes and watches the candle closes itself,
+    # so there is always one running job (GitHub start delays no longer matter)
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       test:
-        description: "Send a test message to Telegram"
+        description: "Only send a test message to Telegram"
         type: boolean
         default: false
 
@@ -14,17 +16,17 @@ permissions:
   contents: write
 
 concurrency:
-  group: signals
+  group: ${{ github.event_name == 'schedule' && 'signals-loop' || 'signals-manual' }}
   cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -37,10 +39,12 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TEST: ${{ github.event.inputs.test }}
+          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '45' || '0' }}
 
       - name: Save state
+        if: always()
         run: |
           git config user.name "signals-bot"
           git config user.email "signals-bot@users.noreply.github.com"
-          git add state.json
-          git diff --staged --quiet || (git commit -m "update state" && git push)
+          if [ -f state.json ]; then git add state.json; fi
+          git diff --staged --quiet || (git commit -m "update state" && git pull --rebase && git push)
