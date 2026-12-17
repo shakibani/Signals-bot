@@ -73,8 +73,9 @@ CROSS_WINDOW = 40          # the first cross must be within the last 40 candles
 ZONE_BREAK_WINDOW = 15     # the support/resistance break must be within +-15 candles of the cross
 
 # ---- levels, stops, targets ----
-RR = 3.0
-MAX_RISK_PCT = {"15m": 6.0, "1h": 10.0, "2h": 12.0, "4h": 15.0, "1d": 20.0}   # skip if the stop is too far (0/None = off)
+TARGET_PCT = (2.5, 5.0, 7.0)   # targets as % from entry (all strategies)
+ROOM_PCT = 3.0               # at least 3% free room to the next swing level
+MAX_RISK_PCT = {"15m": 5.0, "1h": 6.0, "2h": 7.0, "4h": 7.0, "1d": 7.0}   # skip if the stop is too far (0/None = off)
 MIN_ROOM_R = 2.0           # room to the next swing level must be >= 2R ...
 NEAR_SR_ATR = 1.0          # ... and at least 1 ATR
 SR_LOOKBACK = 120
@@ -93,6 +94,14 @@ ICH_EXIT_WINDOW = 8        # price must have been inside/other side of the cloud
 ICH_MAX_DIST_ATR = 3.0     # and still be close to the cloud edge (not extended)
 ICH_MIN_THICK_ATR = 0.8    # thin cloud = range -> no signal
 ICH_SL_ATR = 0.3
+
+# ---- MA100: rejection or break + retest, on every timeframe ----
+MA100_ENABLED = True
+ADX_MIN_MA100 = 20
+MA100_TOUCH_ATR = 0.5      # the wick reaches within 0.5 ATR of MA100 ...
+MA100_PIERCE_ATR = 1.0     # ... and may pierce it by up to 1 ATR
+MA100_BREAK_WINDOW = 15    # the break must be within the last 15 candles
+MA100_SL_ATR = 0.3
 
 # ---- START OF MOVE: first strong candle after a range or after a fall (long) / after a rally (short) ----
 START_ENABLED = True
@@ -134,7 +143,7 @@ SWEEP_SL_ATR = 0.3
 
 # ---- quality score (0-8) and the SPECIAL label ----
 SPECIAL_SCORE = 6
-MIN_SCORE = {"ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
+MIN_SCORE = {"ma100": 4, "ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
 DAILY_SIGNAL_CAP = 4       # at most 4 signals per day (Kabul day); the best-scored ones go first
 SPECIAL_MIN_N = 15         # a strategy earns the special label only after 15 tracked signals ...
 SPECIAL_MIN_TP1 = 0.60     # ... with >= 60% reaching target 1 ...
@@ -171,7 +180,7 @@ TG_FATAL = False
 CANDLE_CACHE = {}
 PROVEN = {}                # kind -> (n, tp1 rate), strategies allowed to carry the SPECIAL label
 
-PULLBACK_KINDS = {"ma725", "ma2550", "pattern", "bo_retest"}
+PULLBACK_KINDS = {"ma725", "ma2550", "pattern", "bo_retest", "ma100"}
 NO_RANGE_FILTER = {"ich", "maru", "start"}
 EOT_ADX_KINDS = {"ich", "maru"}
 
@@ -434,9 +443,9 @@ def pullback_zone(ind, i, side, n):
 
 # ---------------------- support / resistance room and Fibonacci ----------------------
 def room_ok(ind, pos, side, entry, risk):
-    """Enough room (>= MIN_ROOM_R x risk and >= NEAR_SR_ATR) before the nearest recent swing level?"""
+    """Enough room (>= ROOM_PCT of price and >= NEAR_SR_ATR) before the nearest recent swing level?"""
     a = ind["np"]
-    need = max(MIN_ROOM_R * risk, NEAR_SR_ATR * a["atr"][pos])
+    need = max(ROOM_PCT / 100.0 * entry, NEAR_SR_ATR * a["atr"][pos])
     lo = max(pos - SR_LOOKBACK, 0)
     if side == "LONG":
         res = a["high"][lo:pos].max()
@@ -479,8 +488,7 @@ def fib_info(ind, i, side, n):
 
 def r_targets(entry, sl, side):
     sign = 1 if side == "LONG" else -1
-    risk = abs(entry - sl)
-    return [entry + sign * risk * k for k in (1, 2, RR)]
+    return [entry * (1 + sign * p / 100.0) for p in TARGET_PCT]
 
 
 # ---------------------- candle structures ----------------------
@@ -901,6 +909,81 @@ def ich_signal(df, ind, i):
     return None
 
 
+# ---------------------- MA100: rejection / break + retest ----------------------
+def ma100_state(df, ind, i, side):
+    """dict(variant=...) when candle i is the confirming candle of an MA100 rejection or a break + retest."""
+    long = side == "LONG"
+    a = ind["np"]
+    n = len(df)
+    pos = n + i
+    if pos < 130:
+        return None
+    m = ind["manp"][100]
+    atr = a["atr"][pos]
+    if np.isnan(m[pos]) or np.isnan(m[pos - 20]) or np.isnan(atr) or atr <= 0:
+        return None
+    o, h, l, c = a["open"][pos], a["high"][pos], a["low"][pos], a["close"][pos]
+    rng = h - l
+    if rng <= 0 or (c > o) != long:
+        return None
+    close_pos = (c - l) / rng if long else (h - c) / rng
+    follow = c > a["high"][pos - 1] if long else c < a["low"][pos - 1]
+    if close_pos < 0.6 or not (follow or patterns_at(ind, i, side, n)):
+        return None
+    if not adx_ok(ind, i, side, ADX_MIN_MA100, rising=False, need_dir=False):
+        return None
+    cl = a["close"]
+    hold_ok = all((cl[j] > m[j] - 0.3 * atr) if long else (cl[j] < m[j] + 0.3 * atr) for j in range(pos - 3, pos + 1))
+    if not hold_ok or (c <= m[pos] if long else c >= m[pos]):
+        return None
+    slope = m[pos] - m[pos - 10]
+    touch = False
+    for j in (pos - 1, pos):
+        if long and m[j] - MA100_PIERCE_ATR * atr <= a["low"][j] <= m[j] + MA100_TOUCH_ATR * atr:
+            touch = True
+        if not long and m[j] - MA100_TOUCH_ATR * atr <= a["high"][j] <= m[j] + MA100_PIERCE_ATR * atr:
+            touch = True
+    if not touch:
+        return None
+    # A) rejection: price came to MA100 from the right side and was pushed away
+    side_ok = sum((cl[j] > m[j]) if long else (cl[j] < m[j]) for j in range(pos - 9, pos - 2))
+    if side_ok >= 5 and ((slope >= -0.5 * atr) if long else (slope <= 0.5 * atr)):
+        return dict(variant="reject", lvl=float(m[pos]))
+    # B) break + retest
+    for b in range(pos - 2, pos - MA100_BREAK_WINDOW - 1, -1):
+        ab = a["atr"][b]
+        if long:
+            broke = cl[b] > m[b] + 0.2 * ab and cl[b - 1] <= m[b - 1] and (cl[b] - a["open"][b]) >= 0.5 * ab
+        else:
+            broke = cl[b] < m[b] - 0.2 * ab and cl[b - 1] >= m[b - 1] and (a["open"][b] - cl[b]) >= 0.5 * ab
+        if not broke:
+            continue
+        before = sum((cl[j] < m[j]) if long else (cl[j] > m[j]) for j in range(b - 6, b))
+        held = all((cl[j] > m[j] - 0.3 * atr) if long else (cl[j] < m[j] + 0.3 * atr) for j in range(b, pos + 1))
+        if before >= 4 and held:
+            return dict(variant="break", lvl=float(m[pos]), age=pos - b)
+        break
+    return None
+
+
+def ma100_signal(df, ind, i):
+    n = len(df)
+    a = ind["np"]
+    pos = n + i
+    for side in ("SHORT", "LONG"):
+        st = ma100_state(df, ind, i, side)
+        if not st or ma100_state(df, ind, i - 1, side):
+            continue
+        atr = a["atr"][pos]
+        m = st["lvl"]
+        if side == "LONG":
+            sl = min(a["low"][pos - 2:pos + 1].min(), m) - MA100_SL_ATR * atr
+        else:
+            sl = max(a["high"][pos - 2:pos + 1].max(), m) + MA100_SL_ATR * atr
+        return side, sl, st
+    return None
+
+
 # ---------------------- start of move ----------------------
 def start_state(df, ind, i, side):
     """First strong candle of a new move. Two shapes:
@@ -1043,8 +1126,7 @@ def build_message(c, symbol, tf, score, htf_line, special_note, conf_names, pump
     lines.append(f"🛑 استاپ‌لاس ({c['sl_text']}): {fmt(sl)}  (ریسک {risk_pct:.2f}%)")
     lines.append(lev_text(risk_pct))
     for k, t in enumerate(tps, 1):
-        lab = ["ریوارد 1 به 1", "ریوارد 1 به 2", c.get("tp3_label", "ریوارد 1 به 3")][k - 1]
-        lines.append(f"🎯 تارگت {k} ({lab}): {fmt(t)}")
+        lines.append(f"🎯 تارگت {k} (سود {TARGET_PCT[k - 1]:g}%): {fmt(t)}")
     lines.append(f"📊 قدرت روند ADX: {c['adx']:.1f}")
     lines.append(f"🧭 جهت تایم‌فریم بالاتر: {htf_line}")
     if fib:
@@ -1131,6 +1213,21 @@ def collect_candidates(df, ind, tf):
                                     f"قیمت {what} {fmt(lvl)} را جمع کرد، برگشت و کندل بعدی جهت را تأیید کرد{eqt}",
                                     sl, "پشت سایهٔ جمع‌آوری"))
 
+        if MA100_ENABLED:
+            r = ma100_signal(df, ind, i)
+            if r:
+                side, sl, st = r
+                up = side == "LONG"
+                if st["variant"] == "reject":
+                    nm = "MA100: برگشت (ریجکت) از MA100"
+                    det = (f"قیمت به MA100 ({fmt(st['lvl'])}) رسید و رد شد؛ کندل تأیید {'صعودی' if up else 'نزولی'} "
+                           f"همان لحظه بسته شد")
+                else:
+                    nm = "MA100: شکست + ریتست"
+                    det = (f"MA100 ({fmt(st['lvl'])}) {st['age']} کندل قبل {'به بالا' if up else 'به پایین'} شکسته شد، "
+                           f"ریتست انجام شد و کندل تأیید آمد")
+                cands.append(r_cand("ma100", nm, side, i, price, ct, adx, det, sl, "پشت MA100 و کندل تست"))
+
         if START_ENABLED and tf in START_TFS:
             r = start_signal(df, ind, i)
             if r:
@@ -1192,12 +1289,6 @@ def finalize(symbol, tf, df, ind, cands):
         if not room_ok(ind, pos, side, entry, risk):
             continue                                         # too close to the next support/resistance
         tps = list(c["tps"])
-        if fib:                                              # keep target 3 realistic: cap at the 1.618 extension
-            e1618 = fib["e1618"]
-            if side == "LONG" and tps[1] < e1618 < tps[2] and e1618 - entry >= 2 * risk:
-                tps[2], c["tp3_label"] = e1618, "امتداد فیبوناچی 1.618"
-            if side == "SHORT" and tps[2] < e1618 < tps[1] and entry - e1618 >= 2 * risk:
-                tps[2], c["tp3_label"] = e1618, "امتداد فیبوناچی 1.618"
         c["tps"] = tps
         trends = htf_trends(symbol, tf, c["ct"])
         want = 1 if side == "LONG" else -1
@@ -1207,7 +1298,7 @@ def finalize(symbol, tf, df, ind, cands):
         conf = [x["name"] for x in by_group[(side, i)] if x is not c]
         a = ind["np"]
         s_vol = a["volume"][pos] >= 1.5 * a["volume"][pos - 20:pos].mean()
-        s_pat = kind in ("pattern", "ich", "ma725", "ma2550") or bool(patterns_at(ind, i, side, n))
+        s_pat = kind in ("pattern", "ich", "ma725", "ma2550", "ma100") or bool(patterns_at(ind, i, side, n))
         s_fib = bool(fib and 0.382 <= fib["retr"] <= 0.618)
         parts = [c["adx"] >= ADX_STRONG, bool(aligned and aligned[0]), bool(len(aligned) > 1 and aligned[1]),
                  bool(s_vol), bool(s_pat), status == "ok", s_fib, bool(conf)]
