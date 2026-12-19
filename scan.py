@@ -144,7 +144,9 @@ SWEEP_SL_ATR = 0.3
 # ---- quality score (0-8) and the SPECIAL label ----
 SPECIAL_SCORE = 6
 MIN_SCORE = {"ma100": 4, "ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
-DAILY_SIGNAL_CAP = 4       # at most 4 signals per day (Kabul day); the best-scored ones go first
+DAILY_SIGNAL_CAP = 0       # 0 = no limit: every signal that passes the quality filters is sent
+BLOCK_HOURS = 6
+BLOCK_CAP = 0              # 0 = no limit (kept only as an optional switch)
 SPECIAL_MIN_N = 15         # a strategy earns the special label only after 15 tracked signals ...
 SPECIAL_MIN_TP1 = 0.60     # ... with >= 60% reaching target 1 ...
 SPECIAL_MAX_SL = 0.35      # ... and <= 35% stopped out without any target
@@ -164,6 +166,14 @@ MAX_LEV = 25
 TRACK_OUTCOMES = True
 OUTCOME_EXPIRE_H = {"15m": 24, "1h": 72, "2h": 120, "4h": 168, "1d": 336}
 SUMMARY_DAYS = 7
+
+# ---- confirmation + entry on a LOWER timeframe (the signal is kept; it is released when the lower TF confirms) ----
+CONFIRM_ENABLED = True
+CONFIRM_MAP = {"1h": "5m", "2h": "15m", "4h": "15m", "1d": "1h"}
+CONFIRM_WAIT_MIN = {"1h": 90, "2h": 180, "4h": 360, "1d": 720}   # after this, an unconfirmed signal is sent anyway (if still valid)
+CONFIRM_MAX_CHASE_PCT = 1.5   # do not enter if price already ran more than 1.5% beyond the original entry
+CONFIRM_MIN_RISK_ATR = 1.0    # refined stop is at least 1 lower-TF ATR away
+LOW_TF_MIN = {"5m": 5, "15m": 15, "1h": 60}
 
 # ---- timing ----
 CLOSE_DELAY = 8
@@ -1322,7 +1332,9 @@ def finalize(symbol, tf, df, ind, cands):
         key = f"{symbol}|{tf}|{kind}|{side}|{c['ct']}"
         meta = dict(symbol=symbol, tf=tf, kind=kind, name=c["name"], side=side, entry=entry, sl=sl,
                     tps=c["tps"], ct=c["ct"], special=bool(special_note), score=score)
-        out.append({"key": key, "msg": msg, "meta": meta})
+        args = dict(c=c, symbol=symbol, tf=tf, score=score, htf_line=htf_line_text(tf, trends, side),
+                    special_note=special_note, conf_names=conf, pump_note=pump_note, zone_text=zone_text, fib=fib)
+        out.append({"key": key, "msg": msg, "meta": meta, "args": args})
     return out
 
 
@@ -1344,6 +1356,7 @@ def load_state():
     st.setdefault("sent", {})
     st.setdefault("open", {})
     st.setdefault("done", [])
+    st.setdefault("pending", {})
     st.setdefault("last_summary", "")
     return st
 
@@ -1354,7 +1367,7 @@ def save_state(state):
     keep = time.time() - 30 * 86400
     state["done"] = [d for d in state["done"] if d["t"] > keep][-4000:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f)
+        json.dump(state, f, default=lambda o: o.item() if hasattr(o, "item") else str(o))
 
 
 def proven_kinds(state):
@@ -1467,6 +1480,170 @@ def safe_scan(symbol, tf):
         return []
 
 
+def _quota(state):
+    now = datetime.fromtimestamp(time.time(), KABUL)
+    day, blk = now.strftime("%Y-%m-%d"), str(now.hour // BLOCK_HOURS)
+    dc = state.get("day") or {}
+    if dc.get("d") != day:
+        dc = {"d": day, "n": 0, "b": {}}
+    dc.setdefault("b", {})
+    state["day"] = dc
+    return dc, blk
+
+
+def quota_left(state):
+    dc, blk = _quota(state)
+    if DAILY_SIGNAL_CAP and dc["n"] >= DAILY_SIGNAL_CAP:
+        return False
+    if BLOCK_CAP and dc["b"].get(blk, 0) >= BLOCK_CAP:
+        return False
+    return True
+
+
+def quota_use(state):
+    dc, blk = _quota(state)
+    dc["n"] += 1
+    dc["b"][blk] = dc["b"].get(blk, 0) + 1
+
+
+# ---------------------- lower-timeframe confirmation ----------------------
+def confirm_scan(c, df_low, ind_low, now_ms):
+    """Look at the lower-TF candles that closed after the setup candle.
+    Returns ("confirmed", info) | ("drop", reason) | ("wait", None)."""
+    side, sl0, entry0, ct0 = c["side"], c["sl"], c["entry"], c["ct"]
+    long = side == "LONG"
+    n = len(df_low)
+    a = ind_low["np"]
+    ctm = df_low["close_time"].to_numpy()
+    p0 = int(np.searchsorted(ctm, ct0, side="right"))
+    if p0 >= n:
+        return "wait", None
+    hi, lo = a["high"][p0:], a["low"][p0:]
+    tp1 = entry0 * (1 + TARGET_PCT[0] / 100.0) if long else entry0 * (1 - TARGET_PCT[0] / 100.0)
+    if long and (lo.min() <= sl0 or hi.max() >= tp1):
+        return "drop", "stop/target already touched"
+    if not long and (hi.max() >= sl0 or lo.min() <= tp1):
+        return "drop", "stop/target already touched"
+    lowtf = c.get("low_tf", "")
+    fresh_ms = (2 * LOW_TF_MIN.get(lowtf, 15) + 2) * 60000
+    for p in range(max(p0, 60), n):
+        if now_ms - ctm[p] > fresh_ms:
+            continue
+        o_, h_, l_, c_ = a["open"][p], a["high"][p], a["low"][p], a["close"][p]
+        rng = h_ - l_
+        if rng <= 0 or (c_ > o_) != long:
+            continue
+        cpos = (c_ - l_) / rng if long else (h_ - c_) / rng
+        follow = c_ > a["high"][p - 1] if long else c_ < a["low"][p - 1]
+        pats = patterns_at(ind_low, p - n, side, n)
+        if cpos < 0.6 or not (follow or pats):
+            continue
+        chase = (c_ - entry0) / entry0 * 100 if long else (entry0 - c_) / entry0 * 100
+        if chase > CONFIRM_MAX_CHASE_PCT:
+            continue
+        atr = a["atr"][p]
+        if long:
+            sl = min(a["low"][p - 2:p + 1].min() - 0.3 * atr, c_ - CONFIRM_MIN_RISK_ATR * atr)
+            sl = max(sl, sl0)
+            if not (sl < c_ < tp1):
+                continue
+        else:
+            sl = max(a["high"][p - 2:p + 1].max() + 0.3 * atr, c_ + CONFIRM_MIN_RISK_ATR * atr)
+            sl = min(sl, sl0)
+            if not (tp1 < c_ < sl):
+                continue
+        how = " و ".join(pats) if pats else ("کندل ادامه‌دهنده" )
+        t = int(ctm[p]) + 1
+        period = {"1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400}[c["tf_sig"]] * 1000
+        track_ct = -(-t // period) * period - 1
+        return "confirmed", dict(entry=float(c_), sl=float(sl), how=how, track_ct=int(track_ct), ct_low=int(ctm[p]))
+    return "wait", None
+
+
+def build_from_args(args, info=None, note=""):
+    c = dict(args["c"])
+    low = CONFIRM_MAP.get(args["tf"], "")
+    if info:
+        orig = c["entry"]
+        c["entry"], c["sl"] = info["entry"], info["sl"]
+        c["tps"] = [float(t) for t in r_targets(c["entry"], c["sl"], c["side"])]
+        c["detail"] = c["detail"] + f" | ✅ تأیید و ورود دقیق در {low}: {info['how']} (ورود اصلی {args['tf']}: {fmt(orig)})"
+        c["sl_text"] = c["sl_text"] + f"، دقیق‌تر با {low}"
+        c["ct"] = info["ct_low"]
+    elif note:
+        c["detail"] = c["detail"] + " | " + note
+    msg = build_message(c, args["symbol"], args["tf"], args["score"], args["htf_line"], args["special_note"],
+                        args["conf_names"], args["pump_note"], args["zone_text"], args["fib"])
+    return msg, c
+
+
+def release(state, key, args, info=None, note=""):
+    msg, c = build_from_args(args, info, note)
+    if not tg_send(msg):
+        return False
+    state["sent"][key] = time.time()
+    meta = dict(symbol=args["symbol"], tf=args["tf"], kind=c["kind"], name=c["name"], side=c["side"],
+                entry=c["entry"], sl=c["sl"], tps=c["tps"], ct=(info["track_ct"] if info else args["c"]["ct"]),
+                special=bool(args["special_note"]), score=args["score"])
+    state["open"][key] = meta
+    quota_use(state)
+    return True
+
+
+def try_release(state, key, args, now_ms):
+    """Returns "sent", "wait" or "drop"."""
+    tf = args["tf"]
+    low = CONFIRM_MAP[tf]
+    got = fetch(args["symbol"], low)
+    if got is None:
+        return "wait"
+    df_low, ind_low = got
+    c = args["c"]
+    c["low_tf"], c["tf_sig"] = low, tf
+    st, info = confirm_scan(c, df_low, ind_low, now_ms)
+    if st == "drop":
+        return "drop"
+    if st == "confirmed":
+        return "sent" if release(state, key, args, info=info) else "wait"
+    if now_ms - c["ct"] > CONFIRM_WAIT_MIN[tf] * 60000:
+        # no lower-TF confirmation in time: keep the signal (it must not be lost) if it is still valid
+        last = float(df_low["close"].iloc[-1])
+        long = c["side"] == "LONG"
+        tp1 = c["entry"] * (1 + TARGET_PCT[0] / 100.0) if long else c["entry"] * (1 - TARGET_PCT[0] / 100.0)
+        chase = (last - c["entry"]) / c["entry"] * 100 if long else (c["entry"] - last) / c["entry"] * 100
+        valid = (c["sl"] < last < tp1) if long else (tp1 < last < c["sl"])
+        if not valid or chase > CONFIRM_MAX_CHASE_PCT:
+            return "drop"
+        return "sent" if release(state, key, args, note=f"⏳ تأیید {low} نیامد؛ سیگنال اصلی {tf} حفظ شد (ورود را با احتیاط انجام بده)") else "wait"
+    return "wait"
+
+
+def process_pending(state):
+    if not CONFIRM_ENABLED:
+        return 0
+    CANDLE_CACHE.clear()
+    now_ms = int(time.time() * 1000)
+    sent_n = 0
+    for key, args in list(state["pending"].items()):
+        if key in state["sent"]:
+            del state["pending"][key]
+            continue
+        try:
+            res = try_release(state, key, args, now_ms)
+        except Exception as e:
+            print("Pending error:", key, e)
+            res = "wait"
+        if res == "sent":
+            sent_n += 1
+            del state["pending"][key]
+            time.sleep(0.4)
+        elif res == "drop" or now_ms - args["c"]["ct"] > 3 * CONFIRM_WAIT_MIN[args["tf"]] * 60000:
+            del state["pending"][key]
+    if state["pending"] or sent_n:
+        print(time.strftime("%H:%M:%S"), f"pending signals: {len(state['pending'])} | released: {sent_n}")
+    return sent_n
+
+
 def scan_and_send(symbols, tfs, state):
     """Scan the given timeframes, send new signals, follow open ones. Returns how many signals were sent."""
     global PROVEN
@@ -1491,27 +1668,30 @@ def scan_and_send(symbols, tfs, state):
     # best first: higher score, then the start-of-move strategy, then the higher timeframe
     tf_rank = {"15m": 0, "1h": 1, "2h": 2, "4h": 3, "1d": 4}
     fresh.sort(key=lambda x: (-x[0]["meta"]["score"], x[0]["meta"]["kind"] != "start", -tf_rank.get(x[0]["meta"]["tf"], 0)))
-    day = datetime.fromtimestamp(time.time(), KABUL).strftime("%Y-%m-%d")
-    dc = state.get("day") or {}
-    if dc.get("d") != day:
-        dc = {"d": day, "n": 0}
-    state["day"] = dc
     held = 0
     for sg, age_min in fresh:
         key, msg, meta = sg["key"], sg["msg"], sg["meta"]
-        if dc["n"] >= DAILY_SIGNAL_CAP:
+        if not quota_left(state):
             held += 1
+            continue
+        if CONFIRM_ENABLED and meta["tf"] in CONFIRM_MAP and "args" in sg:
+            if key not in state["pending"]:
+                state["pending"][key] = sg["args"]
             continue
         if age_min >= 3:
             msg += f"\n⏱ تأخیر نسبت به بسته شدن کندل: {age_min:.0f} دقیقه"
         if tg_send(msg):
             sent[key] = time.time()
             state["open"][key] = meta
-            dc["n"] += 1
+            quota_use(state)
             new += 1
             time.sleep(0.4)
     if held:
-        print(f"daily cap {DAILY_SIGNAL_CAP} reached: {held} lower-ranked signals not sent")
+        print(f"quota reached (day {DAILY_SIGNAL_CAP}, block {BLOCK_CAP}): {held} lower-ranked signals not sent")
+    try:
+        new += process_pending(state)
+    except Exception as e:
+        print("Pending error:", e)
     try:
         done = update_outcomes(state, tfs)
         maybe_daily_summary(state)
@@ -1554,17 +1734,28 @@ def main():
     if loop_min > 0:
         deadline = time.time() + loop_min * 60
         last_b = int(time.time() // 900)
+        last_5 = int(time.time() // 300)
         print(f"Loop mode: watching candle closes for {loop_min:.0f} minutes")
         while time.time() < deadline and not TG_FATAL:
             now = time.time()
             b = int(now // 900)
+            b5 = int(now // 300)
             if b > last_b and now - b * 900 >= CLOSE_DELAY:
                 last_b = b
+                last_5 = b5
                 try:
                     scan_and_send(symbols, due_timeframes(b * 900), state)
                     save_state(state)
                 except Exception as e:
                     print("Loop scan error:", e)
+            elif b5 > last_5 and now - b5 * 300 >= CLOSE_DELAY:
+                last_5 = b5                       # every 5 minutes: check pending signals for lower-TF confirmation
+                try:
+                    if state["pending"]:
+                        process_pending(state)
+                        save_state(state)
+                except Exception as e:
+                    print("Pending loop error:", e)
             time.sleep(3)
     if TG_FATAL:
         raise SystemExit("Telegram rejected the messages - check TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
