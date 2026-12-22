@@ -41,8 +41,8 @@ from concurrent.futures import ThreadPoolExecutor
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-TIMEFRAMES = ["15m", "1h", "2h", "4h", "1d"]
-LOOKBACK = {"15m": 1, "1h": 1, "2h": 1, "4h": 1, "1d": 1}   # only the candle that just closed (no old candles)
+TIMEFRAMES = ["5m", "15m", "1h", "2h", "4h", "1d"]
+LOOKBACK = {"5m": 1, "15m": 1, "1h": 1, "2h": 1, "4h": 1, "1d": 1}   # only the candle that just closed (no old candles)
 TOP_N = 150
 VOLUME_MULT = 1.0
 MA_TYPE = "SMA"
@@ -65,8 +65,8 @@ RSI_MAX_LONG, RSI_MIN_SHORT = 78, 22
 ADX_PEAK_MIN, ADX_ROLLOVER = 35, 4   # (Ichimoku / no-wick only) ADX peaked >= 35 and fell by 4
 
 # ---- higher-timeframe direction ----
-HTF_MAP = {"15m": ["1h", "4h"], "1h": ["4h", "1d"], "2h": ["4h", "1d"], "4h": ["1d"], "1d": []}
-HTF_REQUIRED = {"15m": True, "1h": False, "2h": False, "4h": False, "1d": False}
+HTF_MAP = {"5m": ["15m", "1h"], "15m": ["1h", "4h"], "1h": ["4h", "1d"], "2h": ["4h", "1d"], "4h": ["1d"], "1d": []}
+HTF_REQUIRED = {"5m": True, "15m": True, "1h": False, "2h": False, "4h": False, "1d": False}
 
 # ---- sequence for the moving-average strategies ----
 CROSS_WINDOW = 40          # the first cross must be within the last 40 candles
@@ -75,7 +75,7 @@ ZONE_BREAK_WINDOW = 15     # the support/resistance break must be within +-15 ca
 # ---- levels, stops, targets ----
 TARGET_PCT = (2.5, 5.0, 7.0)   # targets as % from entry (all strategies)
 ROOM_PCT = 3.0               # at least 3% free room to the next swing level
-MAX_RISK_PCT = {"15m": 5.0, "1h": 6.0, "2h": 7.0, "4h": 7.0, "1d": 7.0}   # skip if the stop is too far (0/None = off)
+MAX_RISK_PCT = {"5m": 3.0, "15m": 5.0, "1h": 6.0, "2h": 7.0, "4h": 7.0, "1d": 7.0}   # skip if the stop is too far (0/None = off)
 MIN_ROOM_R = 2.0           # room to the next swing level must be >= 2R ...
 NEAR_SR_ATR = 1.0          # ... and at least 1 ATR
 SR_LOOKBACK = 120
@@ -89,11 +89,32 @@ ZONE_PIERCE_ATR = 1.0
 PATTERN_SL_ATR = 0.3
 
 # ---- Ichimoku ----
-ICH_ENABLED = True
+ICH_ENABLED = False         # Ichimoku removed (0 of 14 signals reached a target)
 ICH_EXIT_WINDOW = 8        # price must have been inside/other side of the cloud within the last 8 candles
 ICH_MAX_DIST_ATR = 3.0     # and still be close to the cloud edge (not extended)
 ICH_MIN_THICK_ATR = 0.8    # thin cloud = range -> no signal
 ICH_SL_ATR = 0.3
+
+# ---- moving averages: signal only on the FIRST cross, not when price is already far from the MA ----
+MA_CONTEXT = 20            # the 20 candles before the cross must have been on the other side of the MA
+MA_CONTEXT_MIN = 16        # at least 16 of those 20 closes (the candle just before must be one of them)
+MA_MAX_DIST_ATR = 3.0      # skip when the close is more than 3 ATR away from the slow MA
+FC_BODY_ATR = 0.8          # first-cross candle: body >= 0.8 ATR, closes in the right 40% of its range
+FC_VOL_MULT = 1.2
+FC_MAX_DIST_ATR = 1.5      # ... and closes at most 1.5 ATR beyond the MA
+FC_MAX_BODY_ATR = 4.0      # ... but is not a giant candle (> 4 ATR body)
+
+# ---- BOS + pullback (5m and 15m) ----
+BOS_ENABLED = True
+BOS_TFS = ("5m", "15m")
+BOS_LOOKBACK = 12          # break the high/low of the previous 12 candles
+BOS_VOL_MULT = 1.3         # volume vs the average of the previous 20 candles
+BOS_BODY_ATR = 0.8
+BOS_RSI_LONG = (52, 78)    # RSI must support the move (and not be exhausted)
+BOS_RSI_SHORT = (22, 48)
+BOS_PB_WINDOW = 15         # the first pullback must come within 15 candles of the break
+BOS_SL_ATR = 0.3
+ONLY_BOS_TFS = ("5m",)     # on these timeframes only the BOS strategy runs
 
 # ---- MA100: rejection or break + retest, on every timeframe ----
 MA100_ENABLED = True
@@ -119,7 +140,7 @@ START_MAX_CANDLE_ATR = 12.0 # a giant candle (>12 ATR) means the move already ha
 START_SL_MAX_ATR = 3.0
 
 # ---- no-wick candle ----
-MARU_ENABLED = True
+MARU_ENABLED = False        # no-wick candle disabled (85% stopped out)
 MARU_TFS = ("15m", "1h")
 WICK_MAX = 0.12
 MARU_BODY_ATR = 1.2
@@ -143,7 +164,7 @@ SWEEP_SL_ATR = 0.3
 
 # ---- quality score (0-8) and the SPECIAL label ----
 SPECIAL_SCORE = 6
-MIN_SCORE = {"ma100": 4, "ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
+MIN_SCORE = {"bospb": 4, "ma100": 4, "ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
 DAILY_SIGNAL_CAP = 0       # 0 = no limit: every signal that passes the quality filters is sent
 BLOCK_HOURS = 6
 BLOCK_CAP = 0              # 0 = no limit (kept only as an optional switch)
@@ -164,7 +185,7 @@ MAX_LEV = 25
 
 # ---- outcome tracking ----
 TRACK_OUTCOMES = True
-OUTCOME_EXPIRE_H = {"15m": 24, "1h": 72, "2h": 120, "4h": 168, "1d": 336}
+OUTCOME_EXPIRE_H = {"5m": 12, "15m": 24, "1h": 72, "2h": 120, "4h": 168, "1d": 336}
 SUMMARY_DAYS = 7
 
 # ---- confirmation + entry on a LOWER timeframe (the signal is kept; it is released when the lower TF confirms) ----
@@ -177,7 +198,7 @@ LOW_TF_MIN = {"5m": 5, "15m": 15, "1h": 60}
 
 # ---- timing ----
 CLOSE_DELAY = 8
-MAX_AGE_MIN = {"15m": 10, "1h": 20, "2h": 30, "4h": 40, "1d": 90}   # signals are always for the candle that just closed
+MAX_AGE_MIN = {"5m": 4, "15m": 10, "1h": 20, "2h": 30, "4h": 40, "1d": 90}   # signals are always for the candle that just closed
 # ====================================================
 
 BINANCE = "https://data-api.binance.vision"
@@ -191,7 +212,7 @@ CANDLE_CACHE = {}
 PROVEN = {}                # kind -> (n, tp1 rate), strategies allowed to carry the SPECIAL label
 
 PULLBACK_KINDS = {"ma725", "ma2550", "pattern", "bo_retest", "ma100"}
-NO_RANGE_FILTER = {"ich", "maru", "start"}
+NO_RANGE_FILTER = {"ich", "maru", "start", "bospb", "ma100"}
 EOT_ADX_KINDS = {"ich", "maru"}
 
 
@@ -311,6 +332,8 @@ def prepare(df):
     c, h, l = df["close"], df["high"], df["low"]
     ind = {"ma": {n: ma(c, n) for n in (7, 9, 25, 50, 99, 100)}}
     ind["manp"] = {n: s.to_numpy(dtype=float) for n, s in ind["ma"].items()}
+    ind["ema20"] = c.ewm(span=20, adjust=False).mean().to_numpy(dtype=float)
+    ind["ema50"] = c.ewm(span=50, adjust=False).mean().to_numpy(dtype=float)
     tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
     kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2
     span_a_f = (tenkan + kijun) / 2
@@ -696,6 +719,10 @@ def ma_seq_state(df, ind, i, side, fast, mid, slow):
             break
     if cx is None or not adx_ok(ind, i, side, ADX_MIN, rising=False):
         return None
+    cl_ = ind["np"]["close"]
+    opp = sum((cl_[j] < s[j]) if long else (cl_[j] > s[j]) for j in range(cx - MA_CONTEXT, cx))
+    if opp < MA_CONTEXT_MIN:                              # a fresh move: the 20 candles before the cross were on the other side
+        return None
     pats = patterns_at(ind, i, side, n)
     if not pats:
         return None
@@ -956,8 +983,8 @@ def ma100_state(df, ind, i, side):
     if not touch:
         return None
     # A) rejection: price came to MA100 from the right side and was pushed away
-    side_ok = sum((cl[j] > m[j]) if long else (cl[j] < m[j]) for j in range(pos - 9, pos - 2))
-    if side_ok >= 5 and ((slope >= -0.5 * atr) if long else (slope <= 0.5 * atr)):
+    side_ok = sum((cl[j] > m[j]) if long else (cl[j] < m[j]) for j in range(pos - MA_CONTEXT - 1, pos - 2))
+    if side_ok >= MA_CONTEXT_MIN - 2 and ((slope >= -0.5 * atr) if long else (slope <= 0.5 * atr)):
         return dict(variant="reject", lvl=float(m[pos]))
     # B) break + retest
     for b in range(pos - 2, pos - MA100_BREAK_WINDOW - 1, -1):
@@ -968,12 +995,45 @@ def ma100_state(df, ind, i, side):
             broke = cl[b] < m[b] - 0.2 * ab and cl[b - 1] >= m[b - 1] and (a["open"][b] - cl[b]) >= 0.5 * ab
         if not broke:
             continue
-        before = sum((cl[j] < m[j]) if long else (cl[j] > m[j]) for j in range(b - 6, b))
+        before = sum((cl[j] < m[j]) if long else (cl[j] > m[j]) for j in range(b - MA_CONTEXT, b))
         held = all((cl[j] > m[j] - 0.3 * atr) if long else (cl[j] < m[j] + 0.3 * atr) for j in range(b, pos + 1))
-        if before >= 4 and held:
+        if before >= MA_CONTEXT_MIN and held:
             return dict(variant="break", lvl=float(m[pos]), age=pos - b)
         break
     return None
+
+
+def first_cross_state(df, ind, i, side):
+    """The candle that crosses MA100 for the FIRST time after >= 16 of the previous 20 candles on the other side."""
+    long = side == "LONG"
+    a = ind["np"]
+    pos = len(df) + i
+    if pos < 130:
+        return None
+    m = ind["manp"][100]
+    atr = a["atr"][pos]
+    if np.isnan(m[pos]) or np.isnan(atr) or atr <= 0:
+        return None
+    o, h, l, c = a["open"][pos], a["high"][pos], a["low"][pos], a["close"][pos]
+    rng = h - l
+    if rng <= 0 or (c > o) != long:
+        return None
+    cl = a["close"]
+    if long and not (c > m[pos] and cl[pos - 1] < m[pos - 1]):
+        return None
+    if not long and not (c < m[pos] and cl[pos - 1] > m[pos - 1]):
+        return None
+    before = sum((cl[j] < m[j]) if long else (cl[j] > m[j]) for j in range(pos - MA_CONTEXT, pos))
+    if before < MA_CONTEXT_MIN:
+        return None
+    close_pos = (c - l) / rng if long else (h - c) / rng
+    if abs(c - o) < FC_BODY_ATR * atr or close_pos < 0.6 or abs(c - m[pos]) > FC_MAX_DIST_ATR * atr:
+        return None
+    if abs(c - o) > FC_MAX_BODY_ATR * atr or rng > 1.4 * FC_MAX_BODY_ATR * atr:
+        return None                                          # a giant candle: the move has already happened
+    if a["volume"][pos] < FC_VOL_MULT * a["volume"][pos - 20:pos].mean():
+        return None
+    return dict(variant="first", lvl=float(m[pos]), before=int(before))
 
 
 def ma100_signal(df, ind, i):
@@ -981,16 +1041,114 @@ def ma100_signal(df, ind, i):
     a = ind["np"]
     pos = n + i
     for side in ("SHORT", "LONG"):
-        st = ma100_state(df, ind, i, side)
-        if not st or ma100_state(df, ind, i - 1, side):
+        st = first_cross_state(df, ind, i, side) or ma100_state(df, ind, i, side)
+        if not st or ma100_state(df, ind, i - 1, side) or first_cross_state(df, ind, i - 1, side):
             continue
         atr = a["atr"][pos]
         m = st["lvl"]
+        nb = 2 if st["variant"] == "first" else 3      # first cross: stop behind the cross candle (+ the one before)
         if side == "LONG":
-            sl = min(a["low"][pos - 2:pos + 1].min(), m) - MA100_SL_ATR * atr
+            sl = min(a["low"][pos - nb + 1:pos + 1].min(), m if st["variant"] != "first" else 1e18) - MA100_SL_ATR * atr
         else:
-            sl = max(a["high"][pos - 2:pos + 1].max(), m) + MA100_SL_ATR * atr
+            sl = max(a["high"][pos - nb + 1:pos + 1].max(), m if st["variant"] != "first" else -1e18) + MA100_SL_ATR * atr
         return side, sl, st
+    return None
+
+
+# ---------------------- BOS (break of structure) + first pullback ----------------------
+def bos_break(df, ind, pos, side):
+    """True if candle `pos` is a valid structure break: closes beyond the previous 12 candles' high/low,
+    strong body, volume above the 20-candle average, RSI and EMA20/50 confirm. Returns the broken level or None."""
+    long = side == "LONG"
+    a = ind["np"]
+    if pos < 70:
+        return None
+    atr = a["atr"][pos]
+    o, h, l, c = a["open"][pos], a["high"][pos], a["low"][pos], a["close"][pos]
+    rng = h - l
+    if np.isnan(atr) or atr <= 0 or rng <= 0 or (c > o) != long:
+        return None
+    level = a["high"][pos - BOS_LOOKBACK:pos].max() if long else a["low"][pos - BOS_LOOKBACK:pos].min()
+    if (long and c <= level) or (not long and c >= level):
+        return None
+    close_pos = (c - l) / rng if long else (h - c) / rng
+    if abs(c - o) < BOS_BODY_ATR * atr or close_pos < 0.6:
+        return None
+    if a["volume"][pos] < BOS_VOL_MULT * a["volume"][pos - 20:pos].mean():
+        return None
+    rsi = ind["rsi"].iloc[pos]
+    lo, hi = BOS_RSI_LONG if long else BOS_RSI_SHORT
+    if np.isnan(rsi) or not (lo <= rsi <= hi):
+        return None
+    e20, e50 = ind["ema20"][pos], ind["ema50"][pos]
+    structure = (e20 > e50) if long else (e20 < e50)
+    if not structure:                                      # or a visible trend change: higher low / lower high
+        piv = recent_pivots(ind, "lo" if long else "hi", pos, 80)
+        if len(piv) >= 2:
+            structure = (piv[0][1] > piv[1][1]) if long else (piv[0][1] < piv[1][1])
+    if not structure:
+        return None
+    return float(level)
+
+
+def bos_state(df, ind, i, side):
+    """("bos", level, 0) on the break candle itself, ("pullback", level, age) on the first pullback after it."""
+    long = side == "LONG"
+    a = ind["np"]
+    pos = len(df) + i
+    lvl = bos_break(df, ind, pos, side)
+    if lvl is not None:
+        return "bos", lvl, 0
+    atr = a["atr"][pos]
+    o, h, l, c = a["open"][pos], a["high"][pos], a["low"][pos], a["close"][pos]
+    rng = h - l
+    if np.isnan(atr) or atr <= 0 or rng <= 0 or (c > o) != long:
+        return None
+    close_pos = (c - l) / rng if long else (h - c) / rng
+    follow = c > a["high"][pos - 1] if long else c < a["low"][pos - 1]
+    if close_pos < 0.6 or not (follow or patterns_at(ind, i, side, len(df))):
+        return None
+    for b in range(pos - 2, pos - BOS_PB_WINDOW - 1, -1):
+        lvlb = bos_break(df, ind, b, side)
+        if lvlb is None:
+            continue
+        # first pullback: price returns to the broken level now, and did not return to it before
+        rng_b = range(b + 1, pos)
+        if long:
+            untouched = all(a["low"][j] > lvlb + 0.5 * a["atr"][j] for j in rng_b)
+            touch = a["low"][pos] <= lvlb + 0.5 * atr and a["low"][pos] >= lvlb - 1.0 * atr
+            held = a["close"][pos] > lvlb and a["close"][b:pos + 1].min() > lvlb - 0.3 * atr
+        else:
+            untouched = all(a["high"][j] < lvlb - 0.5 * a["atr"][j] for j in rng_b)
+            touch = a["high"][pos] >= lvlb - 0.5 * atr and a["high"][pos] <= lvlb + 1.0 * atr
+            held = a["close"][pos] < lvlb and a["close"][b:pos + 1].max() < lvlb + 0.3 * atr
+        if untouched and touch and held:
+            return "pullback", lvlb, pos - b
+        return None
+    return None
+
+
+def bos_signal(df, ind, i):
+    n = len(df)
+    a = ind["np"]
+    pos = n + i
+    for side in ("SHORT", "LONG"):
+        st = bos_state(df, ind, i, side)
+        if not st:
+            continue
+        kind, lvl, age = st
+        prev = bos_state(df, ind, i - 1, side)
+        if prev and prev[0] == kind:
+            continue
+        atr = a["atr"][pos]
+        if kind == "bos":
+            sl = (a["low"][pos] - BOS_SL_ATR * atr) if side == "LONG" else (a["high"][pos] + BOS_SL_ATR * atr)
+            if abs(a["close"][pos] - sl) > 2.5 * atr:      # a very big break candle: stop at its middle instead
+                mid = (a["open"][pos] + a["close"][pos]) / 2
+                sl = (mid - BOS_SL_ATR * atr) if side == "LONG" else (mid + BOS_SL_ATR * atr)
+        else:
+            sl = retest_stop(ind, pos, side, lvl, BOS_SL_ATR)
+        return side, sl, kind, lvl, age
     return None
 
 
@@ -1180,6 +1338,24 @@ def collect_candidates(df, ind, tf):
         price = df["close"].iloc[i]
         adx = ind["adx"].iloc[i]
 
+        if BOS_ENABLED and tf in BOS_TFS:
+            r = bos_signal(df, ind, i)
+            if r:
+                side, sl, kind_, lvl, age = r
+                up = side == "LONG"
+                if kind_ == "bos":
+                    nm = "BOS + Pullback: شکست ساختار"
+                    det = (f"قیمت {'سقف' if up else 'کف'} ۱۲ کندل قبل ({fmt(lvl)}) را با حجم بالا شکست؛ "
+                           f"EMA20/50، RSI و قدرت کندل هم‌جهت‌اند")
+                else:
+                    nm = "BOS + Pullback: اولین پولبک"
+                    det = (f"{age} کندل قبل سطح {fmt(lvl)} شکسته شد؛ این اولین بازگشت به سطح است و "
+                           f"کندل تأیید {'صعودی' if up else 'نزولی'} آمد")
+                cands.append(r_cand("bospb", nm, side, i, price, ct, adx, det, sl,
+                                    "پشت کندل شکست" if kind_ == "bos" else "پشت سطح شکسته‌شده"))
+        if tf in ONLY_BOS_TFS:
+            continue
+
         for kind, name, fast, mid, slow in (("ma725", "میانگین متحرک MA7/MA25 روی MA99", 7, 25, 99),
                                              ("ma2550", "میانگین متحرک MA25/MA50 روی MA100", 25, 50, 100)):
             r = ma_seq_signal(df, ind, i, fast, mid, slow)
@@ -1228,7 +1404,11 @@ def collect_candidates(df, ind, tf):
             if r:
                 side, sl, st = r
                 up = side == "LONG"
-                if st["variant"] == "reject":
+                if st["variant"] == "first":
+                    nm = "MA100: اولین عبور"
+                    det = (f"اولین عبور قیمت {'به بالای' if up else 'به پایین'} MA100 ({fmt(st['lvl'])}) بعد از "
+                           f"{st['before']} کندل از ۲۰ کندل قبل در سمت مخالف؛ کندل قوی با حجم، نزدیک MA")
+                elif st["variant"] == "reject":
                     nm = "MA100: برگشت (ریجکت) از MA100"
                     det = (f"قیمت به MA100 ({fmt(st['lvl'])}) رسید و رد شد؛ کندل تأیید {'صعودی' if up else 'نزولی'} "
                            f"همان لحظه بسته شد")
@@ -1282,6 +1462,10 @@ def finalize(symbol, tf, df, ind, cands):
             status, pump_note = pump_status(df, ind, i, side)
         if status == "skip":
             continue
+        if kind in ("ma725", "ma2550", "ma100"):
+            slow = ind["manp"][99 if kind == "ma725" else 100][pos]
+            if not np.isnan(slow) and abs(c["entry"] - slow) > MA_MAX_DIST_ATR * ind["np"]["atr"][pos]:
+                continue                                     # price is already far from the moving average
         if kind not in NO_RANGE_FILTER and is_ranging(df, ind, i)[0]:
             continue
         if end_of_trend(ind, i, side, kind):
@@ -1666,7 +1850,7 @@ def scan_and_send(symbols, tfs, state):
                 continue
             fresh.append((sg, age_min))
     # best first: higher score, then the start-of-move strategy, then the higher timeframe
-    tf_rank = {"15m": 0, "1h": 1, "2h": 2, "4h": 3, "1d": 4}
+    tf_rank = {"5m": -1, "15m": 0, "1h": 1, "2h": 2, "4h": 3, "1d": 4}
     fresh.sort(key=lambda x: (-x[0]["meta"]["score"], x[0]["meta"]["kind"] != "start", -tf_rank.get(x[0]["meta"]["tf"], 0)))
     held = 0
     for sg, age_min in fresh:
@@ -1744,18 +1928,17 @@ def main():
                 last_b = b
                 last_5 = b5
                 try:
-                    scan_and_send(symbols, due_timeframes(b * 900), state)
+                    scan_and_send(symbols, ["5m"] + due_timeframes(b * 900), state)
                     save_state(state)
                 except Exception as e:
                     print("Loop scan error:", e)
             elif b5 > last_5 and now - b5 * 300 >= CLOSE_DELAY:
-                last_5 = b5                       # every 5 minutes: check pending signals for lower-TF confirmation
+                last_5 = b5                       # every 5 minutes: 5m BOS scan + pending lower-TF confirmations
                 try:
-                    if state["pending"]:
-                        process_pending(state)
-                        save_state(state)
+                    scan_and_send(symbols, ["5m"], state)
+                    save_state(state)
                 except Exception as e:
-                    print("Pending loop error:", e)
+                    print("5m scan error:", e)
             time.sleep(3)
     if TG_FATAL:
         raise SystemExit("Telegram rejected the messages - check TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
