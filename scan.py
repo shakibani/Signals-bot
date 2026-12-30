@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-TIMEFRAMES = ["5m", "15m", "1h", "2h", "4h", "1d"]
+TIMEFRAMES = ["15m", "1h", "2h", "4h", "1d"]   # 5m is off (BOS on 5m: 813 signals, 81% stopped out)
 LOOKBACK = {"5m": 1, "15m": 1, "1h": 1, "2h": 1, "4h": 1, "1d": 1}   # only the candle that just closed (no old candles)
 TOP_N = 150
 VOLUME_MULT = 1.0
@@ -73,9 +73,8 @@ CROSS_WINDOW = 40          # the first cross must be within the last 40 candles
 ZONE_BREAK_WINDOW = 15     # the support/resistance break must be within +-15 candles of the cross
 
 # ---- levels, stops, targets ----
-TARGET_PCT = (2.5, 5.0, 7.0)   # targets as % from entry (all strategies)
-ROOM_PCT = 3.0               # at least 3% free room to the next swing level
-MAX_RISK_PCT = {"5m": 3.0, "15m": 5.0, "1h": 6.0, "2h": 7.0, "4h": 7.0, "1d": 7.0}   # skip if the stop is too far (0/None = off)
+TARGET_R = (1.0, 2.0, 3.0)      # targets = 1R / 2R / 3R from the stop distance (all strategies)
+MAX_RISK_PCT = {"5m": 2.0, "15m": 3.0, "1h": 4.0, "2h": 5.0, "4h": 6.0, "1d": 8.0}   # skip if the stop is farther than this   # skip if the stop is too far (0/None = off)
 MIN_ROOM_R = 2.0           # room to the next swing level must be >= 2R ...
 NEAR_SR_ATR = 1.0          # ... and at least 1 ATR
 SR_LOOKBACK = 120
@@ -106,7 +105,7 @@ FC_MAX_BODY_ATR = 4.0      # ... but is not a giant candle (> 4 ATR body)
 
 # ---- BOS + pullback (5m and 15m) ----
 BOS_ENABLED = True
-BOS_TFS = ("5m", "15m")
+BOS_TFS = ("15m",)
 BOS_LOOKBACK = 12          # break the high/low of the previous 12 candles
 BOS_VOL_MULT = 1.3         # volume vs the average of the previous 20 candles
 BOS_BODY_ATR = 0.8
@@ -164,7 +163,7 @@ SWEEP_SL_ATR = 0.3
 
 # ---- quality score (0-8) and the SPECIAL label ----
 SPECIAL_SCORE = 6
-MIN_SCORE = {"bospb": 4, "ma100": 4, "ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
+MIN_SCORE = {"bospb": 5, "ma100": 4, "ma725": 4, "ma2550": 4, "ich": 4, "pattern": 4, "bo_retest": 4, "sweep": 4, "maru": 4, "start": 4}   # raise to 5 for even fewer signals
 DAILY_SIGNAL_CAP = 0       # 0 = no limit: every signal that passes the quality filters is sent
 BLOCK_HOURS = 6
 BLOCK_CAP = 0              # 0 = no limit (kept only as an optional switch)
@@ -195,6 +194,11 @@ CONFIRM_WAIT_MIN = {"1h": 90, "2h": 180, "4h": 360, "1d": 720}   # after this, a
 CONFIRM_MAX_CHASE_PCT = 1.5   # do not enter if price already ran more than 1.5% beyond the original entry
 CONFIRM_MIN_RISK_ATR = 1.0    # refined stop is at least 1 lower-TF ATR away
 LOW_TF_MIN = {"5m": 5, "15m": 15, "1h": 60}
+
+# ---- strategy x timeframe filter (based on the bot's real tracked results) ----
+KIND_TFS = {"pattern": ("15m",), "bo_retest": ("15m",), "ma100": ("15m",), "bospb": ("15m",)}
+START_RANGE_TFS = ("1h",)      # "start of move: range exit" only on 1h (2h: 10%, 4h: 0% reached target 1)
+MA100_REJECT_ENABLED = False   # MA100 rejection: 454 signals, 73% stopped out
 
 # ---- timing ----
 CLOSE_DELAY = 8
@@ -478,7 +482,7 @@ def pullback_zone(ind, i, side, n):
 def room_ok(ind, pos, side, entry, risk):
     """Enough room (>= ROOM_PCT of price and >= NEAR_SR_ATR) before the nearest recent swing level?"""
     a = ind["np"]
-    need = max(ROOM_PCT / 100.0 * entry, NEAR_SR_ATR * a["atr"][pos])
+    need = max(MIN_ROOM_R * risk, NEAR_SR_ATR * a["atr"][pos])
     lo = max(pos - SR_LOOKBACK, 0)
     if side == "LONG":
         res = a["high"][lo:pos].max()
@@ -521,7 +525,8 @@ def fib_info(ind, i, side, n):
 
 def r_targets(entry, sl, side):
     sign = 1 if side == "LONG" else -1
-    return [entry * (1 + sign * p / 100.0) for p in TARGET_PCT]
+    risk = abs(entry - sl)
+    return [entry + sign * risk * k for k in TARGET_R]
 
 
 # ---------------------- candle structures ----------------------
@@ -982,9 +987,9 @@ def ma100_state(df, ind, i, side):
             touch = True
     if not touch:
         return None
-    # A) rejection: price came to MA100 from the right side and was pushed away
+    # A) rejection: price came to MA100 from the right side and was pushed away (disabled: weak results)
     side_ok = sum((cl[j] > m[j]) if long else (cl[j] < m[j]) for j in range(pos - MA_CONTEXT - 1, pos - 2))
-    if side_ok >= MA_CONTEXT_MIN - 2 and ((slope >= -0.5 * atr) if long else (slope <= 0.5 * atr)):
+    if MA100_REJECT_ENABLED and side_ok >= MA_CONTEXT_MIN - 2 and ((slope >= -0.5 * atr) if long else (slope <= 0.5 * atr)):
         return dict(variant="reject", lvl=float(m[pos]))
     # B) break + retest
     for b in range(pos - 2, pos - MA100_BREAK_WINDOW - 1, -1):
@@ -1293,8 +1298,9 @@ def build_message(c, symbol, tf, score, htf_line, special_note, conf_names, pump
     lines.append(f"💰 قیمت ورود: {fmt(entry)}")
     lines.append(f"🛑 استاپ‌لاس ({c['sl_text']}): {fmt(sl)}  (ریسک {risk_pct:.2f}%)")
     lines.append(lev_text(risk_pct))
+    lines.append("🔒 بعد از رسیدن به تارگت ۱، استاپ را روی نقطهٔ ورود ببر (بدون ضرر).")
     for k, t in enumerate(tps, 1):
-        lines.append(f"🎯 تارگت {k} (سود {TARGET_PCT[k - 1]:g}%): {fmt(t)}")
+        lines.append(f"🎯 تارگت {k} (ریوارد 1 به {TARGET_R[k - 1]:g}، سود {abs(t - entry) / entry * 100:.1f}%): {fmt(t)}")
     lines.append(f"📊 قدرت روند ADX: {c['adx']:.1f}")
     lines.append(f"🧭 جهت تایم‌فریم بالاتر: {htf_line}")
     if fib:
@@ -1462,6 +1468,10 @@ def finalize(symbol, tf, df, ind, cands):
             status, pump_note = pump_status(df, ind, i, side)
         if status == "skip":
             continue
+        if kind in KIND_TFS and tf not in KIND_TFS[kind]:
+            continue
+        if kind == "start" and c["name"].startswith("شروع حرکت: خروج") and tf not in START_RANGE_TFS:
+            continue
         if kind in ("ma725", "ma2550", "ma100"):
             slow = ind["manp"][99 if kind == "ma725" else 100][pos]
             if not np.isnan(slow) and abs(c["entry"] - slow) > MA_MAX_DIST_ATR * ind["np"]["atr"][pos]:
@@ -1570,18 +1580,20 @@ def proven_kinds(state):
 
 
 def evaluate_open(sig, df, now_ms):
-    """(resolved, result, best_target_reached). Stop is assumed first when both hit in one candle."""
-    side, sl, tps, ct = sig["side"], sig["sl"], sig["tps"], sig["ct"]
+    """(resolved, result, best_target_reached). Stop is assumed first when both hit in one candle.
+    After target 1 the stop moves to the entry (result "BE" if price comes back to it)."""
+    side, sl, tps, ct, entry = sig["side"], sig["sl"], sig["tps"], sig["ct"], sig["entry"]
     sub = df[df["close_time"] > ct]
     best = 0
     for hi, lo in zip(sub["high"].to_numpy(), sub["low"].to_numpy()):
+        stop = entry if best >= 1 else sl
         if side == "LONG":
-            if lo <= sl:
-                return True, "SL", best
+            if lo <= stop:
+                return True, ("BE" if best >= 1 else "SL"), best
             hit = sum(hi >= t for t in tps)
         else:
-            if hi >= sl:
-                return True, "SL", best
+            if hi >= stop:
+                return True, ("BE" if best >= 1 else "SL"), best
             hit = sum(lo <= t for t in tps)
         best = max(best, int(hit))
         if best >= 3:
@@ -1595,6 +1607,8 @@ def outcome_text(sig, res, best):
     head = f"{'🟢' if sig['side'] == 'LONG' else '🔴'} {sig['symbol']} ({sig['tf']}) - {sig['name']}"
     if res == "TP3":
         r = "✅ به تارگت ۳ رسید"
+    elif res == "BE":
+        r = f"🟡 تارگت {best} رسید و بعد قیمت به نقطهٔ ورود برگشت (بدون ضرر با استاپ روی ورود)"
     elif res == "SL":
         r = "❌ استاپ خورد" if best == 0 else f"⚠️ تارگت {best} رسید و بعد استاپ خورد"
     else:
@@ -1703,7 +1717,7 @@ def confirm_scan(c, df_low, ind_low, now_ms):
     if p0 >= n:
         return "wait", None
     hi, lo = a["high"][p0:], a["low"][p0:]
-    tp1 = entry0 * (1 + TARGET_PCT[0] / 100.0) if long else entry0 * (1 - TARGET_PCT[0] / 100.0)
+    tp1 = c["tps"][0]
     if long and (lo.min() <= sl0 or hi.max() >= tp1):
         return "drop", "stop/target already touched"
     if not long and (hi.max() >= sl0 or lo.min() <= tp1):
@@ -1793,7 +1807,7 @@ def try_release(state, key, args, now_ms):
         # no lower-TF confirmation in time: keep the signal (it must not be lost) if it is still valid
         last = float(df_low["close"].iloc[-1])
         long = c["side"] == "LONG"
-        tp1 = c["entry"] * (1 + TARGET_PCT[0] / 100.0) if long else c["entry"] * (1 - TARGET_PCT[0] / 100.0)
+        tp1 = c["tps"][0]
         chase = (last - c["entry"]) / c["entry"] * 100 if long else (c["entry"] - last) / c["entry"] * 100
         valid = (c["sl"] < last < tp1) if long else (tp1 < last < c["sl"])
         if not valid or chase > CONFIRM_MAX_CHASE_PCT:
@@ -1928,17 +1942,21 @@ def main():
                 last_b = b
                 last_5 = b5
                 try:
-                    scan_and_send(symbols, ["5m"] + due_timeframes(b * 900), state)
+                    scan_and_send(symbols, (["5m"] if "5m" in TIMEFRAMES else []) + due_timeframes(b * 900), state)
                     save_state(state)
                 except Exception as e:
                     print("Loop scan error:", e)
             elif b5 > last_5 and now - b5 * 300 >= CLOSE_DELAY:
                 last_5 = b5                       # every 5 minutes: 5m BOS scan + pending lower-TF confirmations
                 try:
-                    scan_and_send(symbols, ["5m"], state)
-                    save_state(state)
+                    if "5m" in TIMEFRAMES:
+                        scan_and_send(symbols, ["5m"], state)
+                        save_state(state)
+                    elif state["pending"]:
+                        process_pending(state)        # lower-TF confirmations are checked every 5 minutes
+                        save_state(state)
                 except Exception as e:
-                    print("5m scan error:", e)
+                    print("5m tick error:", e)
             time.sleep(3)
     if TG_FATAL:
         raise SystemExit("Telegram rejected the messages - check TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
